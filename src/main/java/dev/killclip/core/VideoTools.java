@@ -250,8 +250,13 @@ public final class VideoTools {
       }
 
       cmd.add(output.toString());
-      if (!run(cmd, 600L) || !Files.isRegularFile(output)) {
-         throw new IOException("FFmpeg could not add the sound to the export");
+      Path script = output.resolveSibling("." + output.getFileName() + ".graph.txt");
+      try {
+         if (!run(graphInFile(cmd, script), 600L) || !Files.isRegularFile(output)) {
+            throw new IOException("FFmpeg could not add the sound to the export");
+         }
+      } finally {
+         Files.deleteIfExists(script);
       }
 
       return true;
@@ -296,6 +301,42 @@ public final class VideoTools {
       }
 
       return process.exitValue() == 0;
+   }
+
+   /**
+    * Windows refuses to start a program whose command line is longer than 32,767 characters ("CreateProcess error=206").
+    * A reel of many clips easily passes that with its filter graph alone, so the graph goes in a file next to
+    * {@code script} instead ({@code -filter_complex_script}, which every FFmpeg from 4 to 8 reads). Paths stay single
+    * arguments, so spaces, quotes and accents in them are fine. Throws a plain message if the rest is still too long.
+    */
+   public static List<String> graphInFile(List<String> command, Path script) throws IOException {
+      List<String> out = new ArrayList<>(command);
+      int at = out.indexOf("-filter_complex");
+      if (at >= 0 && at + 1 < out.size()) {
+         Files.writeString(script, out.get(at + 1), java.nio.charset.StandardCharsets.UTF_8);
+         out.set(at, "-filter_complex_script");
+         out.set(at + 1, script.toString());
+      }
+
+      if (commandLength(out) > MAX_COMMAND) {
+         throw new IOException("too many clips for one video (" + commandLength(out) + " characters, Windows allows " + MAX_COMMAND
+            + "). Pick fewer clips with How many");
+      }
+
+      return out;
+   }
+
+   /** Windows' limit on a whole command line, less a little room for quotes. */
+   public static final int MAX_COMMAND = 32_000;
+
+   /** About how long the command line is on Windows: each argument, quoted if it has a space, plus a space between. */
+   public static int commandLength(List<String> command) {
+      int length = 0;
+      for (String arg : command) {
+         length += arg.length() + 1 + (arg.isEmpty() || arg.indexOf(' ') >= 0 || arg.indexOf('\t') >= 0 ? 2 : 0);
+      }
+
+      return length;
    }
 
    private static String seconds(double value) {

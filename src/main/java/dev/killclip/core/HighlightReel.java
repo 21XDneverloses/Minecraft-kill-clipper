@@ -955,7 +955,23 @@ public final class HighlightReel {
    public static void render(List<String> command, double totalSeconds, Path output, DoubleConsumer progress) throws IOException, InterruptedException {
       Files.createDirectories(output.toAbsolutePath().getParent());
       Files.deleteIfExists(output);
-      Process process = new ProcessBuilder(command).redirectErrorStream(true).start();
+      // The graph of a long reel is too big for a Windows command line, so FFmpeg reads it from a file.
+      Path script = output.resolveSibling("." + output.getFileName() + ".graph.txt");
+      try {
+         run(VideoTools.graphInFile(command, script), totalSeconds, output, progress);
+      } finally {
+         Files.deleteIfExists(script);
+      }
+   }
+
+   private static void run(List<String> command, double totalSeconds, Path output, DoubleConsumer progress) throws IOException, InterruptedException {
+      Process process;
+      try {
+         process = new ProcessBuilder(command).redirectErrorStream(true).start();
+      } catch (IOException e) {
+         throw new IOException("could not start FFmpeg (" + e.getMessage() + ")", e);
+      }
+
       ProcessPriority.lower(process);
       String lastError = "";
       try (BufferedReader reader = new BufferedReader(new InputStreamReader(process.getInputStream()))) {
