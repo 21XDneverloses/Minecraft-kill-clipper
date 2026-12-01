@@ -763,8 +763,61 @@ public final class HighlightReel {
       return command(ffmpeg, segments, new Style(transition, transition.seconds, music, 0.0, musicVolume, gameVolume, width, height, fps, false, List.of()), output);
    }
 
-   /** The FFmpeg command that builds the reel. The music may be null; it loops and fades out with the picture. */
+   /**
+    * How the reel is decoded and encoded. {@code encoder} is one of the recorder's encoders: a GPU one also decodes
+    * the clips on the GPU, which takes the heavy H.265 decoding off the CPU. {@code threads} limits FFmpeg's CPU
+    * threads (0 = FFmpeg picks, which is every core).
+    */
+   public record Machine(String encoder, boolean gpuDecode, int threads) {
+      /** The plain CPU build: x264 and software decoding, as reels were made before. */
+      public static final Machine CPU = new Machine("libx264", false, 0);
+      /** Above this many clips the GPU decoders would hold too much video memory at once, so the CPU decodes. */
+      public static final int MAX_GPU_DECODERS = 24;
+
+      /** The reel build for the encoder chosen in settings, kept to a share of the CPU. */
+      public static Machine forEncoder(String encoder, int threads) {
+         boolean gpu = encoder != null && (encoder.endsWith("_nvenc") || encoder.endsWith("_amf") || encoder.endsWith("_qsv"));
+         return new Machine(gpu ? encoder : "libx264", gpu, threads);
+      }
+
+      public boolean gpu() {
+         return !this.encoder.equals("libx264");
+      }
+
+      /** The same build with every input decoded on the CPU (for reels with very many clips). */
+      public Machine cpuDecode() {
+         return new Machine(this.encoder, false, this.threads);
+      }
+
+      /** Encoder settings for a reel: as good as the old x264 CRF 18. Reels stay H.264 so every player and site takes them. */
+      List<String> codec() {
+         List<String> out = new ArrayList<>(switch (this.encoder) {
+            // p5 is a slower NVENC preset than the recorder's p3; it runs on the video engine, not the 3D cores the game uses.
+            case "h264_nvenc", "hevc_nvenc" -> List.of("-c:v", "h264_nvenc", "-preset", "p5", "-tune", "hq", "-rc", "vbr", "-cq", "19", "-b:v", "0",
+               "-spatial-aq", "1");
+            case "h264_amf" -> List.of("-c:v", "h264_amf", "-quality", "quality", "-rc", "cqp", "-qp_i", "18", "-qp_p", "20");
+            case "h264_qsv" -> List.of("-c:v", "h264_qsv", "-preset", "medium", "-global_quality", "20");
+            default -> List.of("-c:v", "libx264", "-preset", "veryfast", "-crf", "18");
+         });
+         if (this.threads > 0 && !this.gpu()) {
+            out.addAll(List.of("-threads", String.valueOf(this.threads)));
+         }
+
+         return out;
+      }
+   }
+
+   /** The FFmpeg command that builds the reel on the CPU, as before. */
    public static List<String> command(String ffmpeg, List<Segment> segments, Style style, Path output) {
+      return command(ffmpeg, segments, style, output, Machine.CPU);
+   }
+
+   /** The FFmpeg command that builds the reel. The music may be null; it loops and fades out with the picture. */
+   public static List<String> command(String ffmpeg, List<Segment> segments, Style style, Path output, Machine machine) {
+      if (machine.gpuDecode() && segments.size() > Machine.MAX_GPU_DECODERS) {
+         machine = machine.cpuDecode();
+      }
+
       int n = segments.size();
       double t = n > 1 ? overlap(segments, style.transitionSeconds()) : 0.0;
       boolean cut = t < 0.05;
@@ -780,6 +833,13 @@ public final class HighlightReel {
          double to = from;
          for (Piece piece : pieces) {
             to = Math.max(to, piece.start() + piece.length());
+         }
+
+         if (machine.gpuDecode()) {
+            // Falls back to the CPU by itself when the GPU can't decode this clip.
+            cmd.addAll(List.of("-hwaccel", "auto"));
+         } else if (machine.threads() > 0) {
+            cmd.addAll(List.of("-threads", String.valueOf(machine.threads())));
          }
 
          cmd.addAll(List.of("-ss", seconds(from), "-t", seconds(to - from + 0.5), "-i", segment.file().toString()));
@@ -920,8 +980,13 @@ public final class HighlightReel {
       }
 
       graph.append("afade=t=in:d=0.3,afade=t=out:st=").append(seconds(total - musicFade)).append(":d=").append(seconds(musicFade)).append("[a]");
-      cmd.addAll(List.of("-filter_complex", graph.toString(), "-map", "[v]", "-map", "[a]", "-t", seconds(total),
-         "-c:v", "libx264", "-preset", "veryfast", "-crf", "18", "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "192k", "-ar", "48000"));
+      if (machine.threads() > 0) {
+         cmd.addAll(List.of("-filter_complex_threads", String.valueOf(machine.threads())));
+      }
+
+      cmd.addAll(List.of("-filter_complex", graph.toString(), "-map", "[v]", "-map", "[a]", "-t", seconds(total)));
+      cmd.addAll(machine.codec());
+      cmd.addAll(List.of("-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "192k", "-ar", "48000"));
       String type = VideoTools.extension(output);
       if (type.equals("mp4") || type.equals("mov")) {
          cmd.addAll(List.of("-movflags", "+faststart"));
@@ -972,7 +1037,8 @@ public final class HighlightReel {
          throw new IOException("could not start FFmpeg (" + e.getMessage() + ")", e);
       }
 
-      ProcessPriority.lower(process);
+      // The reel can take as long as it needs: it only gets the CPU the game leaves over.
+      ProcessPriority.background(process);
       String lastError = "";
       try (BufferedReader reader = new BufferedReader(new InputStreamReader(process.getInputStream()))) {
          String line;

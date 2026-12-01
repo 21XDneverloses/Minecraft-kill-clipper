@@ -7,6 +7,7 @@ import dev.killclip.core.HighlightReel.Role;
 import dev.killclip.core.HighlightReel.Segment;
 import dev.killclip.core.LoadingScreens;
 import dev.killclip.core.LoadingScreens.Span;
+import dev.killclip.core.ProcessPriority;
 import dev.killclip.core.ReelMusic;
 import dev.killclip.core.ReelText;
 import dev.killclip.core.VideoTools;
@@ -483,6 +484,35 @@ public class HighlightReelTest {
       }
    }
 
+   /** The reel is made on the graphics card when the recorder uses it, and on at most half the CPU otherwise. */
+   private static void machines(Path dir, List<Segment> all, HighlightReel.Style style) throws Exception {
+      check(ProcessPriority.backgroundThreads(2) == 2 && ProcessPriority.backgroundThreads(4) == 2 && ProcessPriority.backgroundThreads(12) == 6
+         && ProcessPriority.backgroundThreads(32) == 8, "background threads are half the cores, 2 to 8");
+      HighlightReel.Machine nvidia = HighlightReel.Machine.forEncoder("hevc_nvenc", 4);
+      check(nvidia.gpu() && nvidia.gpuDecode(), "NVIDIA recorder makes reels on the GPU");
+      check(!HighlightReel.Machine.forEncoder("libx264", 4).gpu() && !HighlightReel.Machine.forEncoder(null, 4).gpu(), "x264 recorder stays on the CPU");
+      List<Segment> few = all.subList(0, 5);
+      Path out = dir.resolve("machine.mp4");
+      List<String> gpu = HighlightReel.command("ffmpeg", few, style, out, nvidia);
+      check(gpu.contains("h264_nvenc") && !gpu.contains("libx264"), "reel encodes as H.264 on NVENC");
+      check(java.util.Collections.frequency(gpu, "-hwaccel") == 5, "each clip is decoded on the GPU");
+      check(!gpu.contains("-threads") && gpu.contains("-filter_complex_threads"), "filters keep to their share of the CPU");
+      List<String> many = HighlightReel.command("ffmpeg", all, style, out, nvidia);
+      check(!many.contains("-hwaccel") && many.contains("h264_nvenc"), "very many clips decode on the CPU but still encode on the GPU");
+      List<String> cpu = HighlightReel.command("ffmpeg", few, style, out, HighlightReel.Machine.forEncoder("libx264", 2));
+      int at = cpu.indexOf("libx264");
+      check(at > 0 && cpu.subList(at, cpu.size()).contains("-threads"), "x264 keeps to its share of the CPU");
+      check(java.util.Collections.frequency(cpu, "-threads") == 6, "each decoder too");
+      double total = HighlightReel.length(few, 0.0);
+      for (HighlightReel.Machine machine : List.of(HighlightReel.Machine.forEncoder("libx264", 2), new HighlightReel.Machine("libx264", true, 2))) {
+         // GPU decoding falls back to the CPU by itself when there is no GPU (as on this test machine).
+         HighlightReel.render(HighlightReel.command("ffmpeg", few, style, out, machine), total, out, p -> {
+         });
+         HighlightReel.Info made = HighlightReel.probe("ffmpeg", out);
+         check(made != null && made.audio() && Math.abs(made.seconds() - total) < 0.3, "reel made with " + machine);
+      }
+   }
+
    /**
     * A long reel with your own song in a folder with spaces, an apostrophe, quotes and accents. Before the fix its command
     * line was too long for Windows ("Cannot run program C:\\...ffmpeg.exe: CreateProcess error=206").
@@ -529,6 +559,7 @@ public class HighlightReelTest {
       check(made != null && made.audio(), "long reel made");
       check(Math.abs(made.seconds() - total) < 0.3, "long reel length " + made.seconds() + " vs " + total);
       check(!Files.exists(out.resolveSibling("." + out.getFileName() + ".graph.txt")), "graph file cleaned up");
+      machines(dir, segments, style);
       List<String> huge = new ArrayList<>(command);
       for (int i = 0; i < 400; i++) {
          huge.addAll(List.of("-i", song.toString()));
