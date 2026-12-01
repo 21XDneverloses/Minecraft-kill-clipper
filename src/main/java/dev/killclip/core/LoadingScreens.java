@@ -82,10 +82,11 @@ public final class LoadingScreens {
          return List.of();
       }
 
-      Process process = new ProcessBuilder(List.of(ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin", "-ss", seconds(Math.max(0.0, from)), "-t", seconds(length),
+      Process process = new ProcessBuilder(List.of(ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin", "-threads", String.valueOf(ProcessPriority.backgroundThreads()),
+         "-ss", seconds(Math.max(0.0, from)), "-t", seconds(length),
          "-i", video.toString(), "-an", "-vf", "fps=" + FPS + ",scale=" + WIDTH + ":" + HEIGHT + ",format=gray", "-f", "rawvideo", "-"))
          .redirectError(ProcessBuilder.Redirect.DISCARD).start();
-      ProcessPriority.lower(process);
+      ProcessPriority.background(process);
       List<Boolean> frames = new ArrayList<>();
       byte[] frame = new byte[WIDTH * HEIGHT];
       try (InputStream in = new BufferedInputStream(process.getInputStream(), 1 << 16)) {

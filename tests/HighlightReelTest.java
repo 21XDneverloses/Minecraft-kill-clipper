@@ -7,6 +7,7 @@ import dev.killclip.core.HighlightReel.Role;
 import dev.killclip.core.HighlightReel.Segment;
 import dev.killclip.core.LoadingScreens;
 import dev.killclip.core.LoadingScreens.Span;
+import dev.killclip.core.ProcessPriority;
 import dev.killclip.core.ReelMusic;
 import dev.killclip.core.ReelText;
 import dev.killclip.core.VideoTools;
@@ -473,12 +474,102 @@ public class HighlightReelTest {
          }
       }
 
+      longReel(dir, ordered, music, grid);
       try {
          HighlightReel.render(List.of("ffmpeg", "-loglevel", "error", "-i", dir.resolve("missing.mp4").toString(), dir.resolve("bad.mp4").toString()), 1.0, dir.resolve("bad.mp4"), p -> {
          });
          check(false, "missing input must fail");
       } catch (java.io.IOException expected) {
          check(!expected.getMessage().isEmpty(), "error text");
+      }
+   }
+
+   /** The reel is made on the graphics card when the recorder uses it, and on at most half the CPU otherwise. */
+   private static void machines(Path dir, List<Segment> all, HighlightReel.Style style) throws Exception {
+      check(ProcessPriority.backgroundThreads(2) == 2 && ProcessPriority.backgroundThreads(4) == 2 && ProcessPriority.backgroundThreads(12) == 6
+         && ProcessPriority.backgroundThreads(32) == 8, "background threads are half the cores, 2 to 8");
+      HighlightReel.Machine nvidia = HighlightReel.Machine.forEncoder("hevc_nvenc", 4);
+      check(nvidia.gpu() && nvidia.gpuDecode(), "NVIDIA recorder makes reels on the GPU");
+      check(!HighlightReel.Machine.forEncoder("libx264", 4).gpu() && !HighlightReel.Machine.forEncoder(null, 4).gpu(), "x264 recorder stays on the CPU");
+      List<Segment> few = all.subList(0, 5);
+      Path out = dir.resolve("machine.mp4");
+      List<String> gpu = HighlightReel.command("ffmpeg", few, style, out, nvidia);
+      check(gpu.contains("h264_nvenc") && !gpu.contains("libx264"), "reel encodes as H.264 on NVENC");
+      check(java.util.Collections.frequency(gpu, "-hwaccel") == 5, "each clip is decoded on the GPU");
+      check(!gpu.contains("-threads") && gpu.contains("-filter_complex_threads"), "filters keep to their share of the CPU");
+      List<String> many = HighlightReel.command("ffmpeg", all, style, out, nvidia);
+      check(!many.contains("-hwaccel") && many.contains("h264_nvenc"), "very many clips decode on the CPU but still encode on the GPU");
+      List<String> cpu = HighlightReel.command("ffmpeg", few, style, out, HighlightReel.Machine.forEncoder("libx264", 2));
+      int at = cpu.indexOf("libx264");
+      check(at > 0 && cpu.subList(at, cpu.size()).contains("-threads"), "x264 keeps to its share of the CPU");
+      check(java.util.Collections.frequency(cpu, "-threads") == 6, "each decoder too");
+      double total = HighlightReel.length(few, 0.0);
+      for (HighlightReel.Machine machine : List.of(HighlightReel.Machine.forEncoder("libx264", 2), new HighlightReel.Machine("libx264", true, 2))) {
+         // GPU decoding falls back to the CPU by itself when there is no GPU (as on this test machine).
+         HighlightReel.render(HighlightReel.command("ffmpeg", few, style, out, machine), total, out, p -> {
+         });
+         HighlightReel.Info made = HighlightReel.probe("ffmpeg", out);
+         check(made != null && made.audio() && Math.abs(made.seconds() - total) < 0.3, "reel made with " + machine);
+      }
+   }
+
+   /**
+    * A long reel with your own song in a folder with spaces, an apostrophe, quotes and accents. Before the fix its command
+    * line was too long for Windows ("Cannot run program C:\\...ffmpeg.exe: CreateProcess error=206").
+    */
+   private static void longReel(Path dir, List<Clip> ordered, Path music, BeatDetector.Grid grid) throws Exception {
+      Path odd;
+      try {
+         odd = dir.resolve("My Music's \"Best\" Ünïcødé 曲 folder with spaces");
+      } catch (java.nio.file.InvalidPathException e) {
+         // Java started without a UTF-8 file name encoding (run with LC_ALL=C.UTF-8 to test accents too).
+         odd = dir.resolve("My Music's \"Best\" folder with spaces");
+      }
+
+      Files.createDirectories(odd);
+      Path song = odd.resolve(odd.toString().contains("Ü") ? "my song (final) 'remix' é.wav" : "my song (final) 'remix'.wav");
+      Files.copy(music, song, java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+      Path clips = odd.resolve("clips");
+      Files.createDirectories(clips);
+      List<Segment> segments = new ArrayList<>();
+      for (int i = 0; segments.size() < 90; i++) {
+         Clip clip = ordered.get(i % ordered.size());
+         Path copy = clips.resolve("copy " + i + " " + clip.file().getFileName());
+         if (!Files.exists(copy)) {
+            Files.copy(clip.file(), copy);
+         }
+
+         Clip renamed = new Clip(copy, clip.timeMs(), clip.kills(), clip.moments(), clip.away());
+         segments.add(HighlightReel.segment(renamed, HighlightReel.probe("ffmpeg", copy), 1.0, 0.5, grid, HighlightReel.role(i, 90), 0.0));
+      }
+
+      Path out = odd.resolve("long reel.mp4");
+      double total = HighlightReel.length(segments, 0.0);
+      HighlightReel.Style style = new HighlightReel.Style(HighlightReel.Transition.CUT, 0.0, song, 0.0, 0.8, 0.6, 320, 180, 30, false, List.of());
+      List<String> command = HighlightReel.command("ffmpeg", segments, style, out);
+      check(VideoTools.commandLength(command) > 32_767, "the long reel command is past the Windows limit: " + VideoTools.commandLength(command));
+      check(command.contains(song.toString()), "the song path is one argument");
+      Path script = dir.resolve("graph.txt");
+      List<String> short_ = VideoTools.graphInFile(command, script);
+      check(VideoTools.commandLength(short_) < VideoTools.MAX_COMMAND, "graph moved to a file: " + VideoTools.commandLength(short_));
+      check(short_.contains("-filter_complex_script") && !short_.contains("-filter_complex"), "uses the script option");
+      HighlightReel.render(command, total, out, p -> {
+      });
+      HighlightReel.Info made = HighlightReel.probe("ffmpeg", out);
+      check(made != null && made.audio(), "long reel made");
+      check(Math.abs(made.seconds() - total) < 0.3, "long reel length " + made.seconds() + " vs " + total);
+      check(!Files.exists(out.resolveSibling("." + out.getFileName() + ".graph.txt")), "graph file cleaned up");
+      machines(dir, segments, style);
+      List<String> huge = new ArrayList<>(command);
+      for (int i = 0; i < 400; i++) {
+         huge.addAll(List.of("-i", song.toString()));
+      }
+
+      try {
+         VideoTools.graphInFile(huge, script);
+         check(false, "a command that is still too long must fail");
+      } catch (java.io.IOException expected) {
+         check(expected.getMessage().contains("Pick fewer clips"), "plain message: " + expected.getMessage());
       }
    }
 

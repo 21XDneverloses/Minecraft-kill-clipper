@@ -20,6 +20,8 @@ public final class HitTracker {
    public static final long MAX_BACKDATE_MS = 10000L;
    /** A kill placed on the last hit (nothing better known) sits this long after it, when the blow lands. */
    static final long AFTER_HIT_MS = 250L;
+   /** How long after your last hit an announcement can come and still be placed on that hit. */
+   static final long LATE_ANNOUNCE_MS = 6000L;
    private final Map<String, Long> lastHit = new HashMap<>();
    private final Map<String, Long> goneAt = new HashMap<>();
    /** Kill times of players hit in the world you just left, for announcements that arrive in the next one. */
@@ -52,7 +54,8 @@ public final class HitTracker {
 
    /**
     * When the kill of {@code victim}, announced at {@code receiptMs}, most likely happened: when they were seen
-    * going down if that was shortly before, otherwise the announcement itself.
+    * going down if that was shortly before, else just after your last hit on them if that was a few seconds before,
+    * otherwise the announcement itself.
     */
    public long killTime(String victim, long receiptMs) {
       Long gone = this.goneAt.get(victim);
@@ -64,6 +67,14 @@ public final class HitTracker {
       if (carriedTime != null && receiptMs - this.leftAtMs <= MAX_BACKDATE_MS && receiptMs - carriedTime <= 2L * MAX_BACKDATE_MS) {
          // Announced after the server moved you on (a win shown in the lobby): the fight was in the last world.
          return carriedTime;
+      }
+
+      Long hit = this.lastHit.get(victim);
+      if (hit != null && hit <= receiptMs && receiptMs - hit <= LATE_ANNOUNCE_MS) {
+         // Many duel servers never show the player dying: they turn spectator or are reset, and the kill is only
+         // announced with the victory screen or the "Winner" summary a second or more later. The death was your
+         // last blow, so the clip and the highlight reel show that instead of the victory or defeat screen.
+         return Math.min(receiptMs, hit + AFTER_HIT_MS);
       }
 
       return receiptMs;
