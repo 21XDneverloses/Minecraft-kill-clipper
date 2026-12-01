@@ -27,7 +27,15 @@ public final class HitTrackerTest {
       t.onGone("Opp", 11_000);
       check(t.killTime("Opp", 12_000) == 10_400, "the first time they went down counts");
       t.onBack("Opp");
-      check(t.killTime("Opp", 12_000) == 12_000, "a player who came back alive was not killed then");
+      check(t.killTime("Opp", 12_000) == 10_250, "a player who came back alive (reset by the server) is placed just after your last hit");
+      check(t.killTime("Opp", 10_100) == 10_100, "an announcement right after the hit keeps its own time");
+      check(t.killTime("Opp", 17_000) == 17_000, "an announcement long after your last hit keeps its own time");
+
+      // A duel server that never shows the loser dying: only the victory screen and the Winner line, 2.5 s later.
+      HitTracker duel = new HitTracker();
+      duel.onHit("Rival", 50_000);
+      duel.onHit("Rival", 51_200);
+      check(duel.killTime("Rival", 53_700) == 51_450, "the kill is your last blow, not the victory screen");
       t.onGone("Nobody", 5_000);
       check(t.killTime("Nobody", 6_000) == 6_000, "players you never hit are not tracked");
       check(t.matchEndTime("Opp", 14_000) == 10_250, "match end without a seen death: just after the last hit, not the lobby move");
