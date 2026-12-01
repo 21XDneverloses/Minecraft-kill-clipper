@@ -4,6 +4,7 @@ import dev.killclip.core.BeatDetector;
 import dev.killclip.core.ClipMeta;
 import dev.killclip.core.HighlightReel;
 import dev.killclip.core.LoadingScreens;
+import dev.killclip.core.ProcessPriority;
 import dev.killclip.core.ReelMusic;
 import dev.killclip.core.ReelText;
 import dev.killclip.core.VideoTools;
@@ -609,9 +610,26 @@ public final class HighlightReelScreen extends FlatScreen {
       HighlightReel.Style style = new HighlightReel.Style(job.transition(), t, music, musicStart, 0.8, job.game(), width, height,
          Math.max(30, Math.min(120, config.fps)), job.vertical(), overlays);
       long started = System.nanoTime();
-      HighlightReel.render(HighlightReel.command(job.ffmpeg(), segments, style, job.output()), total, job.output(), p -> progress = p);
-      KillClipperClient.LOGGER.info("Highlight reel {}: {} clips, {} instant replays, {} s at {} BPM, made in {} s", job.output().getFileName(), clips.size(),
-         filmed.size(), String.format(Locale.ROOT, "%.1f", total), String.format(Locale.ROOT, "%.1f", grid.bpm()), (System.nanoTime() - started) / 1_000_000_000L);
+      // Decode and encode on the graphics card when the recorder uses it, and keep the CPU part to half the cores,
+      // so making a reel doesn't make the game stutter.
+      HighlightReel.Machine machine = HighlightReel.Machine.forEncoder(config.encoder, ProcessPriority.backgroundThreads());
+      try {
+         HighlightReel.render(HighlightReel.command(job.ffmpeg(), segments, style, job.output(), machine), total, job.output(), p -> progress = p);
+      } catch (IOException e) {
+         if (!machine.gpu()) {
+            throw e;
+         }
+
+         KillClipperClient.LOGGER.warn("Highlight reel: the graphics card could not make it ({}); making it on the CPU", e.getMessage());
+         machine = HighlightReel.Machine.forEncoder("libx264", machine.threads());
+         progress = 0.0;
+         status = "Making the reel (on the CPU)...";
+         HighlightReel.render(HighlightReel.command(job.ffmpeg(), segments, style, job.output(), machine), total, job.output(), p -> progress = p);
+      }
+
+      KillClipperClient.LOGGER.info("Highlight reel {}: {} clips, {} instant replays, {} s at {} BPM, made with {} in {} s", job.output().getFileName(), clips.size(),
+         filmed.size(), String.format(Locale.ROOT, "%.1f", total), String.format(Locale.ROOT, "%.1f", grid.bpm()), machine.encoder(),
+         (System.nanoTime() - started) / 1_000_000_000L);
       deleteFolder(job.work());
       String saved = "Saved Edited/" + job.output().getFileName() + " (" + time(total) + ")";
       if (job.then() == Then.LINK) {
